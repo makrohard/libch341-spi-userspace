@@ -44,6 +44,7 @@
 #endif
 
 #define CH341_USB_TIMEOUT 1000
+#define CH341_LATE_MS 20   /* a read without a request takes a late answer: its wait, after the request's own 1000 ms */
 #define CH341_WRITE_EP 0x02
 #define CH341_READ_EP 0x82
 #define	CH341_PACKET_LENGTH	0x20
@@ -334,7 +335,8 @@ static void report_failed(const char *func, struct pinedio_inst *inst) {
     if (ST_GET(*ts) != TRANS_ERR || ts->status < 0 || ts->status == LIBUSB_TRANSFER_CANCELLED)
       continue;
     if (ts->status != LIBUSB_TRANSFER_COMPLETED)
-      diag(inst, "%s: %s transfer: error: %s\n", func, i < 0 ? "OUT" : "IN", libusb_error_name(ts->status));
+      diag(inst, "%s: %s transfer: error: %s, %d of %d bytes\n", func, i < 0 ? "OUT" : "IN",
+           libusb_error_name(ts->status), ts->actual, t->length);
     else
       diag(inst, "%s: %s transfer: short: %d of %d bytes\n", func, i < 0 ? "OUT" : "IN", ts->actual, t->length);
     return;
@@ -369,6 +371,9 @@ static int32_t usb_transfer(struct pinedio_inst *inst, const char *func, unsigne
   bool stalled = false;   /* no transfer progressed within PINEDIO_XFER_MS */
   int submit_err = 0;      /* a failed submit: its error, for the report */
   const char *submit_dir = "";
+  inst->req_unanswered = false;
+  if (inst->out_of_step)
+    return -1;
   /* An abandoned request (a transfer whose callback did not come within the drain deadline) blocks every new one
    * until that callback has run: its states and buffers may still be written. */
   if (inst->req_abandoned) {
@@ -437,6 +442,7 @@ static int32_t usb_transfer(struct pinedio_inst *inst, const char *func, unsigne
       inst->transfer_ins[free_idx]->length = cur_todo;
       inst->transfer_ins[free_idx]->buffer = in_buf;
       inst->transfer_ins[free_idx]->user_data = &ts_in[free_idx];
+      inst->transfer_ins[free_idx]->timeout = writecnt > 0 ? CH341_USB_TIMEOUT : CH341_LATE_MS;
       /* ACTIVE before the submit: the transfer can complete on another thread's event handling (another
        * instance's worker) before submit returns; marking it after would overwrite that completion. */
       ST_SET(ts_in[free_idx], TRANS_ACTIVE);
@@ -513,6 +519,9 @@ err:
   bool drained = req_drain(inst, &drain_end);
   if (!drained)
     inst->req_abandoned = true;
+  inst->req_unanswered = drained && !stalled && !submit_err &&
+      (writecnt == 0 || (ts_outp->status == LIBUSB_TRANSFER_COMPLETED && ts_outp->actual == (int) writecnt)) &&
+      ts_in[0].status == LIBUSB_TRANSFER_TIMED_OUT && ts_in[0].actual == 0;
   if (func) {
     if (submit_err)
       diag(inst, "%s: failed to submit %s transfer: %s\n", func, submit_dir, libusb_error_name(submit_err));
@@ -575,6 +584,8 @@ int32_t pinedio_init_at_port(struct pinedio_inst *inst, void *driver, const char
   inst->req_buf_out = inst->req_buf_in = NULL;
   inst->req_cap_out = inst->req_cap_in = 0;
   inst->req_abandoned = false;
+  inst->req_unanswered = false;
+  inst->out_of_step = false;
   inst->req_out.st = TRANS_IDLE;
   for (int i = 0; i < USB_IN_TRANSFERS; i++)
     inst->req_in[i].st = TRANS_IDLE;
@@ -942,26 +953,26 @@ int32_t pinedio_transceive(struct pinedio_inst* inst, uint8_t *write_buf, uint8_
   PINEDIO_API(inst, transceive_locked(inst, write_buf, read_buf, count));
 }
 
-static int32_t digital_read_locked(struct pinedio_inst *inst, uint32_t pin) {
-  uint8_t buf[] = {
-    0xA0,
-  };
-  uint8_t output[6];
+static int32_t read_input_locked(struct pinedio_inst *inst, const char *func, uint32_t *input);
 
-  int32_t ret = usb_transfer(inst, "pinedio_digital_read", sizeof(buf), sizeof(output), buf, output);
+static int32_t digital_read_locked(struct pinedio_inst *inst, uint32_t pin) {
+  uint32_t input;
+  int32_t ret = read_input_locked(inst, "pinedio_digital_read", &input);
   if (ret < 0) {
     diag(inst, "Could not get input pins.\n");
     return ret;
   }
-  // *input = ((output[2] & 0x80) << 16) | ((output[1] & 0xef) << 8) | output[0];
-  return output[0] & 1 << pin; // maybe?
+  return input & 0xff & 1 << pin;
 }
 
 int32_t pinedio_digital_read(struct pinedio_inst *inst, uint32_t pin) {
   PINEDIO_API(inst, digital_read_locked(inst, pin));
 }
 
-/* The CH341 input word (D-lines + status bits); the mutex is held. func NULL: no log lines. */
+/* The CH341 input word (D-lines + status bits); the mutex is held. func NULL: no log lines. A read without an answer
+ * in time is asked once more: a Pi Zero's USB port loses single ones, most under load, and asking changes nothing.
+ * The next request would take a late answer for its own, so before that it is read away: whole, or not one byte came.
+ * Any other end is a failure, and no request goes out any more until the device is opened again. */
 static int32_t read_input_locked(struct pinedio_inst *inst, const char *func, uint32_t *input)
 {
   uint8_t buf[] = {
@@ -970,6 +981,14 @@ static int32_t read_input_locked(struct pinedio_inst *inst, const char *func, ui
   uint8_t output[6] = {0};
 
   int32_t ret = usb_transfer(inst, func, sizeof(buf), sizeof(output), buf, output);
+  if (ret < 0 && inst->req_unanswered &&
+      (usb_transfer(inst, NULL, 0, sizeof(output), NULL, output) == 0 || inst->req_unanswered)) {
+    ret = usb_transfer(inst, func, sizeof(buf), sizeof(output), buf, output);
+    if (ret == 0 && func)
+      diag(inst, "%s: asked once more, answered\n", func);
+  }
+  if (ret < 0)
+    inst->out_of_step = true;
   *input = ((output[2] & 0x80) << 16) | ((output[1] & 0xef) << 8) | output[0];
   return ret;
 }

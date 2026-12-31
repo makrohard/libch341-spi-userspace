@@ -13,6 +13,13 @@ Userspace driver for [PINE64 LoRa USB Adapter](https://pine64.com/product/pinedi
   a poll callback has not returned, or the poll thread has not ended, within that deadline: deinit never waits
   longer than it).
 - A USB request without progress for `PINEDIO_XFER_MS` (3 s) fails with -1 instead of waiting for ever.
+- A pin read whose request went out whole and whose answer times out (1 s) with not one byte is asked once more:
+  `pinedio_digital_read`, `pinedio_get_irq_state` and the poll thread's. Before that a read of 20 ms takes away an
+  answer that comes late; one that comes later still is not caught. The log then says `<function>: asked once more,
+  answered`. When that fails too, or a pin read fails in any other way, every later call that needs the device
+  returns -1 until `pinedio_deinit` and a new init. SPI transfers and writes are not repeated.
+- So a pin read takes about 1 s longer when an answer is lost, 2 s when the second one is lost too, and twice that behind
+  a poll with the same luck. When a callback never comes it is up to about 7 s.
 - The libusb callbacks only store a transfer's result; the failing call reports it after its wait
   (`<function>: IN|OUT transfer: ...` instead of `cb_in:` / `cb_out:` lines). Nothing is written while the USB
   mutex is held: lines are collected and written after the unlock, on a private dup of stderr, by a write that

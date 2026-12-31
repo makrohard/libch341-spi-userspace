@@ -81,8 +81,10 @@ struct pinedio_inst {
   uint8_t *req_buf_out, *req_buf_in;
   uint32_t req_cap_out, req_cap_in;
   bool req_abandoned;
+  bool req_unanswered;               /* the last request went out whole and ended in time, with not one byte of answer */
+  bool out_of_step;                  /* a pin read failed, the next answer may be an old one: no request until deinit */
   bool cs_release_pending;           /* an AUTO_CS release failed: it goes out before the next assertion */
-  char diag[256];                    /* diagnostics collected under the mutex, written after its unlock */
+  char diag[512];                    /* diagnostics collected under the mutex, written after its unlock */
   size_t diag_len;
   pthread_cond_t poll_cond;          /* the worker's waits (CLOCK_MONOTONIC) and deinit's caller wait */
   bool worker_started;

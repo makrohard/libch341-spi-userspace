@@ -83,7 +83,7 @@ int libusb_control_transfer(libusb_device_handle *h, uint8_t t, uint8_t r, uint1
   /* libusb_get_string_descriptor (inline in libusb.h) for the product string: an empty answer */
   (void) h; (void) t; (void) r; (void) v; (void) i; (void) to; if (n) b[0] = 0; return 0;
 }
-const char *libusb_error_name(int e) { (void) e; return "fake"; }
+const char *libusb_error_name(int e) { return e == LIBUSB_TRANSFER_TIMED_OUT ? "LIBUSB_TRANSFER_TIMED_OUT" : "fake"; }
 /* Transfers. By default every transfer fails (IO), as before. With g_fake_io_ok set, transfers are allocated,
  * a submit queues the transfer and libusb_handle_events_timeout completes the queue: an IN transfer reads the
  * scripted input word g_fake_in[0..2]; g_fake_fail makes every submit fail again (a gone device). Submit and
@@ -123,6 +123,7 @@ static int g_fake_complete_in_submit;  /* complete an IN transfer inside submit 
 static int g_fake_complete_out_in_submit;   /* the same for an OUT transfer */
 static int g_fake_hold_out;            /* OUT transfers stay queued (never completed) while set */
 static int g_fake_hold_in;             /* IN transfers likewise */
+static int g_fake_hold_away;           /* the library's short reads for a late answer likewise */
 static int g_fake_out_short_at, g_fake_out_n;   /* the n-th OUT completion (counted from 0 when armed) is short */
 static enum libusb_transfer_status g_fake_in_status[8];   /* IN completions' statuses, in order */
 static int g_fake_in_status_n, g_fake_in_status_i;
@@ -186,7 +187,8 @@ int libusb_handle_events_timeout(libusb_context *c, struct timeval *tv) {
   int n = 0, kept = 0;
   for (int i = 0; i < g_fake_nq; i++) {          /* a held OUT transfer stays queued: its callback never comes */
     struct libusb_transfer *t = g_fake_q[i];
-    if (__atomic_load_n((t->endpoint & 0x80) ? &g_fake_hold_in : &g_fake_hold_out, __ATOMIC_SEQ_CST)) g_fake_q[kept++] = t;
+    if (__atomic_load_n((t->endpoint & 0x80) ? &g_fake_hold_in : &g_fake_hold_out, __ATOMIC_SEQ_CST) ||
+        (g_fake_hold_away && (t->endpoint & 0x80) && t->timeout == 20)) g_fake_q[kept++] = t;
     else done[n++] = t;
   }
   g_fake_nq = kept;
@@ -197,6 +199,18 @@ int libusb_handle_events_timeout(libusb_context *c, struct timeval *tv) {
 }
 void libusb_exit(libusb_context *c) { (void) c; }
 
+/* With g_fake_fifo set the device answers as the real one: every command that asks for input leaves the input word of
+ * that moment in a queue, an IN transfer that completes takes the oldest, one that fails takes none. */
+static int g_fake_fifo;
+static uint8_t g_fake_answers[16][2];   /* the words' first two bytes: pins 0 to 7, 8 to 15 */
+static uint8_t g_fake_says[8][2];       /* the first n commands' words, in order; after them g_fake_in */
+static int g_fake_nsays, g_fake_asked;
+static int g_fake_nanswers;
+static int g_fake_lost;                 /* the answers of the next n commands never come */
+static int g_fake_partial;              /* the bytes an IN transfer that times out reports */
+static int g_fake_out_timeout;          /* the next n OUT transfers time out */
+static unsigned g_fake_limits[16];      /* each IN transfer's limit in ms, in order */
+static int g_fake_nlimits;
 static void fake_complete(struct libusb_transfer *t) {
     t->status = __atomic_load_n(&g_fake_fail_status, __ATOMIC_SEQ_CST) ? LIBUSB_TRANSFER_NO_DEVICE
                                                                        : LIBUSB_TRANSFER_COMPLETED;
@@ -211,6 +225,25 @@ static void fake_complete(struct libusb_transfer *t) {
       t->actual_length = t->length - 1;                         /* this OUT completes one byte short */
     if (t->endpoint & 0x80)
       for (int k = 0; k < t->length && k < 3; k++) t->buffer[k] = __atomic_load_n(&g_fake_in[k], __ATOMIC_SEQ_CST);
+    if (g_fake_fifo && (t->endpoint & 0x80)) {
+      if (g_fake_nlimits < 16) g_fake_limits[g_fake_nlimits++] = t->timeout;
+      if (t->status == LIBUSB_TRANSFER_COMPLETED && g_fake_nanswers) {
+        memcpy(t->buffer, g_fake_answers[0], 2);
+        memmove(g_fake_answers, g_fake_answers + 1, sizeof(g_fake_answers[0]) * (size_t) --g_fake_nanswers);
+      } else if (t->status == LIBUSB_TRANSFER_COMPLETED) {
+        t->status = LIBUSB_TRANSFER_TIMED_OUT;
+      }
+      if (t->status == LIBUSB_TRANSFER_TIMED_OUT) t->actual_length = g_fake_partial;
+    } else if (g_fake_fifo && g_fake_out_timeout > 0) {
+      g_fake_out_timeout--;
+      t->status = LIBUSB_TRANSFER_TIMED_OUT;
+      t->actual_length = 0;
+    } else if (g_fake_fifo && t->status == LIBUSB_TRANSFER_COMPLETED && t->buffer[0] == 0xA0) {
+      int k = g_fake_asked++;
+      uint8_t w[2] = { __atomic_load_n(&g_fake_in[0], __ATOMIC_SEQ_CST), __atomic_load_n(&g_fake_in[1], __ATOMIC_SEQ_CST) };
+      if (g_fake_lost > 0) g_fake_lost--;
+      else if (g_fake_nanswers < 16) memcpy(g_fake_answers[g_fake_nanswers++], k < g_fake_nsays ? g_fake_says[k] : w, 2);
+    }
     t->callback(t);
 }
 
