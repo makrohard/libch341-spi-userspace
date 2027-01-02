@@ -20,6 +20,10 @@ Userspace driver for [PINE64 LoRa USB Adapter](https://pine64.com/product/pinedi
   returns -1 until `pinedio_deinit` and a new init. SPI transfers and writes are not repeated.
 - So a pin read takes about 1 s longer when an answer is lost, 2 s when the second one is lost too, and twice that behind
   a poll with the same luck. When a callback never comes it is up to about 7 s.
+- An init first reads away what an earlier open left unread in the device: 20 ms when there is nothing, a little more
+  for each answer. It fails when a read ends in any other way, or when more than 16 answers come. An answer that arrives
+  after that is not caught. An init that returns -4 still has a USB transfer outstanding: the caller must keep the
+  instance's memory and the libusb reference (no `libusb_exit`) until a `pinedio_deinit` returns 0 or the process ends.
 - The libusb callbacks only store a transfer's result; the failing call reports it after its wait
   (`<function>: IN|OUT transfer: ...` instead of `cb_in:` / `cb_out:` lines). Nothing is written while the USB
   mutex is held: lines are collected and written after the unlock, on a private dup of stderr, by a write that

@@ -45,6 +45,7 @@
 
 #define CH341_USB_TIMEOUT 1000
 #define CH341_LATE_MS 20   /* a read without a request takes a late answer: its wait, after the request's own 1000 ms */
+#define CH341_OLD_MAX 16   /* old answers read away at an open at most: one SPI transfer of 255 bytes leaves up to 9 */
 #define CH341_WRITE_EP 0x02
 #define CH341_READ_EP 0x82
 #define	CH341_PACKET_LENGTH	0x20
@@ -371,7 +372,9 @@ static int32_t usb_transfer(struct pinedio_inst *inst, const char *func, unsigne
   bool stalled = false;   /* no transfer progressed within PINEDIO_XFER_MS */
   int submit_err = 0;      /* a failed submit: its error, for the report */
   const char *submit_dir = "";
-  inst->req_unanswered = false;
+  /* A read without a request takes what is left in the device, up to a whole packet. */
+  const unsigned int in_max = writecnt > 0 ? CH341_PACKET_LENGTH - 1 : CH341_PACKET_LENGTH;
+  inst->req_end = PINEDIO_REQ_FAILED;
   if (inst->out_of_step)
     return -1;
   /* An abandoned request (a transfer whose callback did not come within the drain deadline) blocks every new one
@@ -438,7 +441,7 @@ static int32_t usb_transfer(struct pinedio_inst *inst, const char *func, unsigne
   do {
     /* Schedule new reads as long as there are free transfers and unscheduled bytes to read. */
     while ((in_done + in_active) < readcnt && ST_GET(ts_in[free_idx]) == TRANS_IDLE) {
-      unsigned int cur_todo = MIN(CH341_PACKET_LENGTH - 1, readcnt - in_done - in_active);
+      unsigned int cur_todo = MIN(in_max, readcnt - in_done - in_active);
       inst->transfer_ins[free_idx]->length = cur_todo;
       inst->transfer_ins[free_idx]->buffer = in_buf;
       inst->transfer_ins[free_idx]->user_data = &ts_in[free_idx];
@@ -519,9 +522,13 @@ err:
   bool drained = req_drain(inst, &drain_end);
   if (!drained)
     inst->req_abandoned = true;
-  inst->req_unanswered = drained && !stalled && !submit_err &&
-      (writecnt == 0 || (ts_outp->status == LIBUSB_TRANSFER_COMPLETED && ts_outp->actual == (int) writecnt)) &&
-      ts_in[0].status == LIBUSB_TRANSFER_TIMED_OUT && ts_in[0].actual == 0;
+  if (drained && !stalled && !submit_err && readcnt > 0 && readcnt <= in_max &&   /* one IN */
+      (writecnt == 0 || (ts_outp->status == LIBUSB_TRANSFER_COMPLETED && ts_outp->actual == (int) writecnt))) {
+    if (ts_in[0].status == LIBUSB_TRANSFER_TIMED_OUT && ts_in[0].actual == 0)
+      inst->req_end = PINEDIO_REQ_UNANSWERED;
+    else if (ts_in[0].status == LIBUSB_TRANSFER_COMPLETED)
+      inst->req_end = PINEDIO_REQ_SHORT;
+  }
   if (func) {
     if (submit_err)
       diag(inst, "%s: failed to submit %s transfer: %s\n", func, submit_dir, libusb_error_name(submit_err));
@@ -535,6 +542,20 @@ err:
   if (!drained)
     diag(inst, "%s: a USB transfer did not end within %d ms: request abandoned\n",
             func ? func : "usb_transfer", PINEDIO_DRAIN_MS);
+  return -1;
+}
+
+/* Answers of an earlier open that nobody read are still in the device: the first requests would take them. Reads them
+ * away, each of any length up to a whole packet. 0 only when a read then found nothing at all. */
+static int32_t read_old_answers_away(struct pinedio_inst *inst) {
+  uint8_t old[CH341_PACKET_LENGTH];
+  for (int i = 0; i <= CH341_OLD_MAX; i++) {
+    int32_t ret = usb_transfer(inst, NULL, 0, sizeof(old), NULL, old);
+    if (ret < 0 && inst->req_end == PINEDIO_REQ_UNANSWERED)
+      return 0;
+    if (ret < 0 && inst->req_end != PINEDIO_REQ_SHORT)
+      return -1;
+  }
   return -1;
 }
 
@@ -584,7 +605,7 @@ int32_t pinedio_init_at_port(struct pinedio_inst *inst, void *driver, const char
   inst->req_buf_out = inst->req_buf_in = NULL;
   inst->req_cap_out = inst->req_cap_in = 0;
   inst->req_abandoned = false;
-  inst->req_unanswered = false;
+  inst->req_end = PINEDIO_REQ_FAILED;
   inst->out_of_step = false;
   inst->req_out.st = TRANS_IDLE;
   for (int i = 0; i < USB_IN_TRANSFERS; i++)
@@ -748,6 +769,11 @@ int32_t pinedio_init_at_port(struct pinedio_inst *inst, void *driver, const char
    * Only thing required is pinmux, what is anyway configured by CS change function.
    */
 
+  if (read_old_answers_away(inst) != 0) {
+    diag_printf("Failed to read old answers away.\n");
+    ret = -3;   /* the libusb reference was taken */
+    goto deinit_on_error;
+  }
   if (pinedio_set_cs(inst, false) != 0) {
     diag_printf("Failed to set the initial CS level.\n");
     ret = -3;   /* the libusb reference was taken */
@@ -764,8 +790,7 @@ int32_t pinedio_init_at_port(struct pinedio_inst *inst, void *driver, const char
   return 0;
 
 deinit_on_error:
-  pinedio_deinit(inst);
-  return ret;
+  return pinedio_deinit(inst) == 0 ? ret : -4;
 }
 
 /* Configuration: before init, or after init only while no other call on this instance can run (the caller
@@ -981,8 +1006,8 @@ static int32_t read_input_locked(struct pinedio_inst *inst, const char *func, ui
   uint8_t output[6] = {0};
 
   int32_t ret = usb_transfer(inst, func, sizeof(buf), sizeof(output), buf, output);
-  if (ret < 0 && inst->req_unanswered &&
-      (usb_transfer(inst, NULL, 0, sizeof(output), NULL, output) == 0 || inst->req_unanswered)) {
+  if (ret < 0 && inst->req_end == PINEDIO_REQ_UNANSWERED &&
+      (usb_transfer(inst, NULL, 0, sizeof(output), NULL, output) == 0 || inst->req_end == PINEDIO_REQ_UNANSWERED)) {
     ret = usb_transfer(inst, func, sizeof(buf), sizeof(output), buf, output);
     if (ret == 0 && func)
       diag(inst, "%s: asked once more, answered\n", func);

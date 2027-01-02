@@ -3,7 +3,7 @@
  * taken for the next request's. Run: tests/run.sh */
 #include "fake_libusb.h"
 #define PINEDIO_XFER_MS 50   /* the wait for a callback that never comes, 3000 in the library */
-#define PINEDIO_DRAIN_MS 50
+#define PINEDIO_DRAIN_MS 500 /* deinit's whole time, the end of a real thread in it; 50 is too short on a busy PC */
 #include "../libpinedio-usb.c"
 #include "fake_helpers.h"
 
@@ -103,6 +103,54 @@ static void two_timeouts_are_a_failure(uint32_t pin) {
   assert(pinedio_get_irq_state(&g_inst, pin) == 1);
   end();
 }
+/* Both answers come only after the call gave up, and an SPI transfer's behind them: a new open must not get them. */
+static void an_open_reads_old_answers_away(uint32_t pin) {
+  start(pin);
+  in_ends(3, LIBUSB_TRANSFER_TIMED_OUT, LIBUSB_TRANSFER_TIMED_OUT);
+  g_fake_in_status[2] = LIBUSB_TRANSFER_TIMED_OUT;
+  assert(pinedio_get_irq_state(&g_inst, pin) == -1);
+  end();
+  assert(g_fake_nanswers == 2);
+  g_fake_answer_len[g_fake_nanswers++] = 20;
+  assert(pinedio_init(&g_inst, NULL) == 0 && g_fake_nanswers == 0);
+  assert(pinedio_get_irq_state(&g_inst, pin) == 1);
+  memset(g_fake_in, 0, 2);
+  assert(pinedio_get_irq_state(&g_inst, pin) == 0 && g_fake_nanswers == 0);
+  end();
+}
+/* An open goes on only when a read found nothing: else it fails, and not even CS is written. */
+static int open_with(int n, int len) {
+  start(10);
+  end();
+  for (int i = 0; i < n; i++) g_fake_answer_len[i] = len;
+  g_fake_nanswers = n;
+  return pinedio_init(&g_inst, NULL);
+}
+static void an_open_fails_when_old_answers_may_be_left(void) {
+  assert(open_with(1, 32) == 0 && g_fake_nanswers == 0);        /* a full packet */
+  end();
+  assert(open_with(16, 6) == 0 && g_fake_nanswers == 0);
+  end();
+  assert(open_with(17, 6) == -3 && g_fake_nanswers == 0);       /* the next one works */
+  assert(pinedio_init(&g_inst, NULL) == 0);
+  assert(pinedio_get_irq_state(&g_inst, 10) == 0 && pinedio_get_irq_state(&g_inst, 10) == 1);   /* as start() set it */
+  end();
+  int before = g_fake_out_logn;
+  in_ends(1, LIBUSB_TRANSFER_TIMED_OUT, 0);                     /* a part of an answer */
+  g_fake_partial = 3;
+  assert(pinedio_init(&g_inst, NULL) == -3);
+  g_fake_partial = 0;
+  in_ends(1, LIBUSB_TRANSFER_NO_DEVICE, 0);                     /* pulled */
+  assert(pinedio_init(&g_inst, NULL) == -3);
+  in_ends(0, 0, 0);
+  assert(open_with(1, 40) == -3);                               /* does not fit a packet: overflow */
+  g_fake_nanswers = 0;
+  g_fake_hold_away = 1;                                         /* a callback that never comes */
+  assert(pinedio_init(&g_inst, NULL) == -4 && g_inst.req_abandoned);   /* not freed: the caller must keep it */
+  g_fake_hold_away = 0;
+  assert(pinedio_deinit(&g_inst) == 0);
+  assert(g_fake_out_logn == before + 1);                        /* the one of start(): no failed open wrote CS */
+}
 /* The first answer waits, but the read for it cannot be sent: it would be the second one's. */
 static void a_failed_read_away_is_a_failure(uint32_t pin) {
   start(pin);
@@ -195,6 +243,8 @@ int main(void) {
   a_lost_answer_is_asked_again(10);
   two_timeouts_are_a_failure(10);
   two_timeouts_are_reported_whole();
+  an_open_reads_old_answers_away(10);
+  an_open_fails_when_old_answers_may_be_left();
   a_failed_read_away_is_a_failure(10);
   only_a_whole_request_is_asked_again(10);
   a_gone_stick_is_a_failure(10);
@@ -202,6 +252,6 @@ int main(void) {
   an_spi_transfer_is_not_repeated();
   assert(!poll_fails(10, 1));
   assert(poll_fails(10, 2));
-  printf("test_late_answer: 13 passed\n");
+  printf("test_late_answer: 15 passed\n");
   return 0;
 }

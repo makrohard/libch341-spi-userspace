@@ -202,7 +202,8 @@ void libusb_exit(libusb_context *c) { (void) c; }
 /* With g_fake_fifo set the device answers as the real one: every command that asks for input leaves the input word of
  * that moment in a queue, an IN transfer that completes takes the oldest, one that fails takes none. */
 static int g_fake_fifo;
-static uint8_t g_fake_answers[16][2];   /* the words' first two bytes: pins 0 to 7, 8 to 15 */
+static uint8_t g_fake_answers[32][2];   /* the words' first two bytes: pins 0 to 7, 8 to 15 */
+static int g_fake_answer_len[32];       /* 6 for a pin read's; a longer one does not fit a read of 6 */
 static uint8_t g_fake_says[8][2];       /* the first n commands' words, in order; after them g_fake_in */
 static int g_fake_nsays, g_fake_asked;
 static int g_fake_nanswers;
@@ -218,6 +219,12 @@ static void fake_complete(struct libusb_transfer *t) {
       int k = __atomic_fetch_add(&g_fake_in_status_i, 1, __ATOMIC_SEQ_CST);
       if (k < g_fake_in_status_n) t->status = g_fake_in_status[k];
     }
+    if (!g_fake_fifo && (t->endpoint & 0x80) && t->timeout == 20 && t->status == LIBUSB_TRANSFER_COMPLETED) {
+      t->status = LIBUSB_TRANSFER_TIMED_OUT;                    /* a read without a request: nothing was left */
+      t->actual_length = 0;
+      t->callback(t);
+      return;
+    }
     int short_mode = __atomic_load_n(&g_fake_short, __ATOMIC_SEQ_CST);   /* 1: zero bytes, 2: one short */
     t->actual_length = (t->endpoint & 0x80) && short_mode ? (short_mode == 1 ? 0 : t->length - 1) : t->length;
     if (!(t->endpoint & 0x80) && __atomic_load_n(&g_fake_out_short_at, __ATOMIC_SEQ_CST) > 0 &&
@@ -227,9 +234,13 @@ static void fake_complete(struct libusb_transfer *t) {
       for (int k = 0; k < t->length && k < 3; k++) t->buffer[k] = __atomic_load_n(&g_fake_in[k], __ATOMIC_SEQ_CST);
     if (g_fake_fifo && (t->endpoint & 0x80)) {
       if (g_fake_nlimits < 16) g_fake_limits[g_fake_nlimits++] = t->timeout;
-      if (t->status == LIBUSB_TRANSFER_COMPLETED && g_fake_nanswers) {
+      if (t->status == LIBUSB_TRANSFER_COMPLETED && g_fake_nanswers && g_fake_answer_len[0] > t->length) {
+        t->status = LIBUSB_TRANSFER_OVERFLOW;
+      } else if (t->status == LIBUSB_TRANSFER_COMPLETED && g_fake_nanswers) {
         memcpy(t->buffer, g_fake_answers[0], 2);
+        t->actual_length = g_fake_answer_len[0];
         memmove(g_fake_answers, g_fake_answers + 1, sizeof(g_fake_answers[0]) * (size_t) --g_fake_nanswers);
+        memmove(g_fake_answer_len, g_fake_answer_len + 1, sizeof(g_fake_answer_len[0]) * (size_t) g_fake_nanswers);
       } else if (t->status == LIBUSB_TRANSFER_COMPLETED) {
         t->status = LIBUSB_TRANSFER_TIMED_OUT;
       }
@@ -239,10 +250,13 @@ static void fake_complete(struct libusb_transfer *t) {
       t->status = LIBUSB_TRANSFER_TIMED_OUT;
       t->actual_length = 0;
     } else if (g_fake_fifo && t->status == LIBUSB_TRANSFER_COMPLETED && t->buffer[0] == 0xA0) {
-      int k = g_fake_asked++;
+      int k = __atomic_fetch_add(&g_fake_asked, 1, __ATOMIC_SEQ_CST);
       uint8_t w[2] = { __atomic_load_n(&g_fake_in[0], __ATOMIC_SEQ_CST), __atomic_load_n(&g_fake_in[1], __ATOMIC_SEQ_CST) };
       if (g_fake_lost > 0) g_fake_lost--;
-      else if (g_fake_nanswers < 16) memcpy(g_fake_answers[g_fake_nanswers++], k < g_fake_nsays ? g_fake_says[k] : w, 2);
+      else if (g_fake_nanswers < 32) {
+        g_fake_answer_len[g_fake_nanswers] = 6;
+        memcpy(g_fake_answers[g_fake_nanswers++], k < g_fake_nsays ? g_fake_says[k] : w, 2);
+      }
     }
     t->callback(t);
 }

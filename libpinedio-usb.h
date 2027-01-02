@@ -81,7 +81,11 @@ struct pinedio_inst {
   uint8_t *req_buf_out, *req_buf_in;
   uint32_t req_cap_out, req_cap_in;
   bool req_abandoned;
-  bool req_unanswered;               /* the last request went out whole and ended in time, with not one byte of answer */
+  enum pinedio_req_end {             /* how the last failed request ended; set by usb_transfer */
+    PINEDIO_REQ_FAILED,
+    PINEDIO_REQ_UNANSWERED,          /* it went out whole, its one IN transfer timed out with not one byte */
+    PINEDIO_REQ_SHORT,               /* the same, but the IN transfer took a whole answer shorter than asked for */
+  } req_end;
   bool out_of_step;                  /* a pin read failed, the next answer may be an old one: no request until deinit */
   bool cs_release_pending;           /* an AUTO_CS release failed: it goes out before the next assertion */
   char diag[512];                    /* diagnostics collected under the mutex, written after its unlock */
@@ -98,6 +102,9 @@ struct pinedio_inst {
   char product_string[97];
 };
 
+/* 0: open. -1: libusb was not initialised. -2, -3: failed, libusb_exit() is the caller's. -4: failed, and a USB transfer is
+ * still outstanding: the caller keeps the instance and the libusb reference until a pinedio_deinit() returns 0 or the
+ * process ends. */
 int32_t pinedio_init(struct pinedio_inst* inst, void* driver);
 // As pinedio_init, but only the device on USB port port_path ("<bus>-<port>[.<port>...]", as in sysfs);
 // NULL = any port. PINEDIO_HAS_INIT_AT_PORT tells a caller that this function exists.
